@@ -2,6 +2,14 @@
 
 Released versions only.
 
+## 1.0.4 - Profile Fixes
+
+Bug fixes. No new features.
+
+- Cars keep their profile when you load a save. Before, a car that had a profile when you saved could lose it just after the save loaded, so it wasn't posted for sale or sent where its profile said.
+- With many profiles, the Profiles tab now puts them on more than one row. Before, profiles past the edge of the panel, and + New, couldn't be clicked.
+- Long profile names are shortened on their buttons so the rows fit. The Name box still shows the whole name.
+
 ## 1.0.3 - Photo and Report a Bug Fixes
 
 Bug fixes from player reports. No new features.

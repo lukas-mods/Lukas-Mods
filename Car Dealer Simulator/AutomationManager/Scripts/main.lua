@@ -10,7 +10,7 @@
 -- New file-level state goes into an existing table, not a new local, and
 -- every change is checked with luac -p before it ships.
 local MOD = "AutomationManager"
-local VERSION = "1.0.3"
+local VERSION = "1.0.4"
 local function log(msg) print("[" .. MOD .. "] " .. tostring(msg) .. "\n") end
 
 ---------------------------------------------------------------------------
@@ -1326,9 +1326,38 @@ local function intake_tick()
         -- by something else (the game's reset, another automation mod): the
         -- profile drops, and no sale check starts for a car that wasn't worked.
         if cur and applied[cur] then failures[cur .. "~carried"] = true end
+        -- Just after a load the map reads empty before the game has filled it
+        -- in, which would drop every profile restored from profiles.lua (and
+        -- its Post for Sale) for cars the platform then works anyway
+        -- (measured). Nothing drops that way until the map has held a task
+        -- this session, or has read empty for a minute: a record left
+        -- from a session quit without saving still drops then. The marks live
+        -- in failures under "~" keys, which its walkers skip.
+        -- A save loaded later in the same game run brings a new platform
+        -- object, so the wait starts over for it.
+        local okA, addr = pcall(function() return robot:GetAddress() end)
+        if okA and addr and addr ~= failures["~mapRobot"] then
+            failures["~mapRobot"] = addr
+            failures["~mapFilled"], failures["~mapEmptySince"], failures["~mapWaitLogged"] = nil, nil, nil
+        end
+        if #entries > 0 then
+            failures["~mapFilled"], failures["~mapEmptySince"] = true, nil
+        elseif not failures["~mapFilled"] then
+            failures["~mapEmptySince"] = failures["~mapEmptySince"] or os.clock()
+        end
+        -- Sized against two real loads: the first car reached a station 9 s
+        -- and 35 s after the drop, so the map had filled by then.
+        local MAP_SETTLE_SECS = 60
+        local since = failures["~mapEmptySince"]
+        local settled = failures["~mapFilled"] or (since and os.clock() - since >= MAP_SETTLE_SECS)
         for id in pairs(applied) do
-            if not hasTask[id] and not failures[id .. "~carried"] then
-                log("profile for " .. id .. " (" .. tostring(applied[id]) .. ") dropped: its task was removed before the platform took the car (the game's reset, or another automation mod)")
+            if not hasTask[id] and not failures[id .. "~carried"] and not settled then
+                if not failures["~mapWaitLogged"] then
+                    failures["~mapWaitLogged"] = true
+                    log("task map empty since load: keeping applied profiles until it fills (up to " .. MAP_SETTLE_SECS .. " s)")
+                end
+            elseif not hasTask[id] and not failures[id .. "~carried"] then
+                log("profile for " .. id .. " (" .. tostring(applied[id]) .. ") dropped: its task was removed before the platform took the car (the game's reset, or another automation mod; task map: " .. #entries .. " entries)")
                 salePending["@" .. id] = nil
                 applied[id] = nil pruned = true
             elseif not hasTask[id] then
@@ -4565,10 +4594,24 @@ local function fill_profiles(h, list, outer)
     local p = draft()
     local row = new_row(outer, list)
     row_text(row, outer, "Profiles:", nil, COLORS.dim)
-    for _, n in ipairs(profile_names()) do
-        add_button(h, row, n, 160, "select:" .. n, n == ui.selected and COLORS.btnOn or COLORS.btnOff, 16)
+    -- One row held eight buttons beside the label; the rest were drawn past
+    -- the panel's edge and couldn't be clicked. They go on rows of eight
+    -- under the label, with + New after the last. A label wider than its
+    -- button widens it, so names past 14 characters are cut on the button;
+    -- the Name box shows the whole name of the selected one.
+    do
+        local n = 0
+        for _, name in ipairs(profile_names()) do
+            if n % 8 == 0 then row = new_row(outer, list) end
+            n = n + 1
+            local label = name
+            local len = utf8.len(name)
+            if len and len > 14 then label = name:sub(1, utf8.offset(name, 14) - 1) .. "." end
+            add_button(h, row, label, 160, "select:" .. name, name == ui.selected and COLORS.btnOn or COLORS.btnOff, 16)
+        end
+        if n % 8 == 0 then row = new_row(outer, list) end
+        add_button(h, row, "+ New", 110, "newprofile", COLORS.btnDark, 16)
     end
-    add_button(h, row, "+ New", 110, "newprofile", COLORS.btnDark, 16)
 
     row = new_row(outer, list)
     row_text(row, outer, "Name:", nil, COLORS.dim)
@@ -6387,6 +6430,7 @@ AutomationManager = {
     add_custom_parts = add_custom_parts,
     reset_car = reset_car,
     slot_names = function() return SLOT_NAMES end,
+    -- Keys holding "@", "#" or "~" are internal marks, not car ids.
     failures = function() return failures end,
     bay_cars = bay_cars,
 }
