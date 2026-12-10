@@ -18,6 +18,7 @@
 
 <p align="center">
   <img src=".github/assets/parts-manager-hero.jpg" width="720" alt="The Parts Manager app on the office computer">
+  <br><em>Pictured: version 1.1.</em>
 </p>
 
 **Skip the Hundred Clicks.** Parts Manager is an app on your tablet and your office computer.
@@ -40,6 +41,7 @@ Needs the game's "Workshop Upgrades & Sprint Racing" update (October 2026) or la
 
 <p align="center">
   <img src=".github/assets/steam-achievements-hero.jpg" width="720" alt="The Steam Achievements app on the office computer">
+  <br><em>Pictured: version 1.0.</em>
 </p>
 
 **Track as You Play.** Steam Achievements is an app on your tablet and your office computer, plus a small panel on your screen.
@@ -81,6 +83,7 @@ Needs the Steam version of the game and an **EXPERIMENTAL** build of UE4SS, the 
 
 <p align="center">
   <img src=".github/assets/automation-manager-hero.jpg" width="720" alt="Automation Manager's Board: a map of the shop from above, showing each station's state, the cars in it, and the platform's line, Driving · Apex Motors Vanguard">
+  <br><em>Pictured: version 1.0.</em>
 </p>
 
 **Profiles for the Automation Platform.** Automation Manager adds an app to the tablet and the office computer.
