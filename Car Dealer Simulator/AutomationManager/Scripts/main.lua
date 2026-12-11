@@ -10,7 +10,7 @@
 -- New file-level state goes into an existing table, not a new local, and
 -- every change is checked with luac -p before it ships.
 local MOD = "AutomationManager"
-local VERSION = "1.0.4"
+local VERSION = "1.0.5"
 local function log(msg) print("[" .. MOD .. "] " .. tostring(msg) .. "\n") end
 
 ---------------------------------------------------------------------------
@@ -511,7 +511,32 @@ local function car_needs(car)
     else
         seen.tuning = "unread"
     end
-    local tuned = seen.tuning ~= false
+    -- Custom paint (E_VehiclePaintColor 19) comes from tuning, and the game's
+    -- automation screen forbids body, wash and paint for it as for a tuned
+    -- car. Unreadable counts as Custom, the same safe side as the tuning read.
+    local colour = nil
+    local colorField = struct_field("S_VehiclePaintColor", "ColorName")
+    if colorField then pcall(function() colour = info.Color[colorField] end) end
+    colour = type(colour) == "number" and math.tointeger(colour) or nil
+    seen.custom = colour == nil and "unread" or colour == 19
+    -- The Paint Booth judges the live car instead (IsTuningCar: a tuning
+    -- component on the actor), which a Tuning Workshop visit adds before the
+    -- saved record shows it; its warning doesn't stop a robot's paint job,
+    -- so a car painted at the workshop was painted over. Unreadable counts as
+    -- tuned. One out-parameter table, read back.
+    if valid(vehicle) then
+        local out = {}
+        local okT = pcall(function() vehicle:IsTuningCar(out) end)
+        -- No and/or here: they can't carry a false result through.
+        local v = nil
+        if okT then v = out_field("IsTuned", out) end
+        if v == true then seen.tunedCar = true
+        elseif v == false then seen.tunedCar = false
+        else seen.tunedCar = "unread" end
+    else
+        seen.tunedCar = "unread"
+    end
+    local tuned = seen.tuning ~= false or seen.custom ~= false or seen.tunedCar ~= false
     local function score(fn)
         local out = {}
         local ok = pcall(function() info[fn](info, out) end)
@@ -525,8 +550,8 @@ local function car_needs(car)
         body = seen.body ~= nil and seen.body < 0.98 and not tuned,
         wash = seen.visuals ~= nil and seen.visuals < 0.98 and not tuned,
         -- The paint booth paints by itself (the robot doesn't wait for a
-        -- worker) and doesn't compare colours, so only tuning rules it out,
-        -- as on the game's own screen.
+        -- worker) and doesn't compare colours, so only tuning or Custom paint
+        -- rules it out, as on the game's own screen.
         paint = not tuned,
     }
     return n, seen
@@ -1022,11 +1047,55 @@ local function intake_tick()
     local robot = robot_now()
     if not robot then return end
     -- The parts, fuses and fluids for a Replace Damaged job, picked by the
-    -- game's own mechanic dialogue the way its automation page does: open the
-    -- dialogue on the car, choose the part type, press Replace All, read the
-    -- worker's picks, then clear them and close. The robot and the mechanic
-    -- act only on these lists, so a job without them is closed with no work.
+    -- game's own mechanic options the way its automation page does: open the
+    -- dialogue on the car, choose the part type, press Replace All, export the
+    -- picks, take the picked parts out of storage with the game's own trade,
+    -- then close. The robot and the mechanic act only on these lists, so a job
+    -- without them is closed with no work. A returned plan's parts are out of
+    -- storage; a refused plan has taken none.
     -- Returns { storage = {slot -> part}, fluids = {kind -> value}, fuses = {...}, n = count } or nil and why.
+    local function got(h)
+        local ok, v = pcall(function() return h:get() end)
+        if ok then return v end
+        return h
+    end
+    -- A plan's parts, each live part once: several slots can hold the same
+    -- part (one handle each), told apart by full name.
+    local function distinct_parts(parts)
+        local out, seen = {}, {}
+        for _, it in pairs(parts or {}) do
+            if valid(it) then
+                -- A part whose name can't be read is kept: one returned twice
+                -- costs less than one never returned.
+                local okN, n = pcall(function() return it:GetFullName() end)
+                if not (okN and n) then out[#out + 1] = it
+                elseif not seen[n] then
+                    seen[n] = true
+                    out[#out + 1] = it
+                end
+            end
+        end
+        return out
+    end
+    -- Item instances in a container, all stacks; nil when it can't be read.
+    local function count_items(c)
+        if not valid(c) then return nil end
+        local n, bad = 0, 0
+        local ok = pcall(function()
+            c.Items:ForEach(function(_, e)
+                local stack = got(e)
+                if not valid(stack) then bad = bad + 1 return end
+                local okI = pcall(function()
+                    stack.ItemInstances:ForEach(function(_, ie)
+                        if valid(got(ie)) then n = n + 1 end
+                    end)
+                end)
+                if not okI then bad = bad + 1 end
+            end)
+        end)
+        if not ok or bad > 0 then return nil end
+        return n
+    end
     local function plan_parts(car, partType, mode)
         local info = info_by_id(car)
         local worker = first_live("BP_Worker_MechanicalWorkshop_C")
@@ -1045,20 +1114,25 @@ local function intake_tick()
         -- CreateDialogue (one out-parameter, the widget) rather than
         -- CreateSimpleDialogue, whose out-delegates UE4SS can't store into.
         local o1 = {}
-        run("keep", function() worker:AutomationBuforAlreadyScheduledParts() end)
         run("open", function() worker:CreateDialogue(o1) end)
         local okD, dlg = pcall(function() return worker.DialogueWidget end)
         if not (okD and valid(dlg)) then dlg = out_field("Widget", o1) end
-        local plan, picked = nil, nil
+        local plan, opts, ctx = nil, nil, nil
         if valid(dlg) then
             run("hide", function() dlg:SetVisibility(2) end)
+            -- The picks live on the dialogue's mechanic options and their context
+            -- (game builds from 27260860 on); without them the job is refused.
             if run("setup", function() dlg["Schedule Mechanical Work"](dlg, info, worker, true) end)
-                and run("type", function() dlg.WBP_SwitchCarPartSelector:SelectOption(partType) end)
+                and run("options", function()
+                    opts, ctx = dlg.MechanicalOptions, dlg.MechanicalContext
+                    if not valid(opts) or not valid(ctx) then error("no mechanic options on this game build") end
+                end)
+                and run("type", function() opts.SwitchCarPartSelector:SelectOption(partType) end)
                 and run(mode == "disassemble" and "disassembleAll" or "replaceAll", function()
-                    if mode == "disassemble" then dlg:ForceClickDissasembleAll() else dlg:ForceClickReplaceAll() end
+                    if mode == "disassemble" then opts:ForceClickDissasembleAll() else opts:ForceClickReplaceAll() end
                 end) then
                 local outs = { {}, {}, {}, {}, {}, {} }
-                if run("read", function() worker:GetCarPartsToChange(outs[1], outs[2], outs[3], outs[4], outs[5], outs[6]) end) then
+                if run("read", function() ctx:ExportForMechanic(outs[1], outs[2], outs[3], outs[4], outs[5], outs[6]) end) then
                     -- UE4SS hands map out-parameters back as plain Lua tables whose
                     -- keys and values are handles into the call's own memory, gone
                     -- once it returns: writing those into the task crashed the game.
@@ -1100,9 +1174,10 @@ local function intake_tick()
                     end
                     -- Array out-parameters don't come back from UE4SS at all (the
                     -- take-off list read empty on a Disassemble), so the two name
-                    -- lists are read from the worker's own fields, before the clear.
-                    local function worker_names(field, fallback)
-                        local out, okA, arr = {}, pcall(function() return worker[field] end)
+                    -- lists are read from the context's own fields, which the export
+                    -- copies as they are.
+                    local function ctx_names(field, fallback)
+                        local out, okA, arr = {}, pcall(function() return ctx[field] end)
                         if okA and arr then
                             pcall(function()
                                 for i = 1, #arr do
@@ -1126,7 +1201,7 @@ local function intake_tick()
                         "ShockAbsorberLF", "ShockAbsorberLR", "ShockAbsorberRF", "ShockAbsorberRR", "SuspensionPinLF",
                         "SuspensionPinRF", "Windshield" }) do
                         pcall(function()
-                            local row = dlg["CarPart_" .. rn]
+                            local row = opts["CarPart_" .. rn]
                             if not valid(row) then return end
                             local key = text_of(row.CarPartIndex)
                             local inst = row.IsCarPartInstalled
@@ -1145,7 +1220,7 @@ local function intake_tick()
                     local fluidLevel = {}
                     for _, rn in ipairs({ "EngineFluid", "BrakeFluid", "CoolerFluid" }) do
                         pcall(function()
-                            local row = dlg["CarPart_" .. rn]
+                            local row = opts["CarPart_" .. rn]
                             if not valid(row) then return end
                             local ft = row.E_FluidType
                             local txt = ""
@@ -1164,10 +1239,14 @@ local function intake_tick()
                         first = first or (k .. " installed=" .. tostring(v.installed) .. " text='" .. tostring(v.txt) .. "'")
                     end
                     trail[#trail + 1] = "rows " .. n .. (first and (" (" .. first .. ")") or "")
-                    picked = tbl("CarPartsForSwap_Storage")
-                    plan = { storage = picked, cond = cond, fluidLevel = fluidLevel, fluids = tbl("FluidsToChange"),
-                        fuses = worker_names("FusesToSwap_Keys", "FusesToSwap_Keys"), off = worker_names("CarPartsToDisassemble", "CarPartsToDisassemble"),
+                    plan = { storage = tbl("CarPartsForSwapStorage"), cond = cond, fluidLevel = fluidLevel, fluids = tbl("FluidsToChange"),
+                        fuses = ctx_names("BrokenOrMissingFuseKeys", "FusesToSwapKeys"), off = ctx_names("PartDisassemblies", "CarPartsToDisassemble"),
                         offFuses = out_field("DisassembleFusses", table.unpack(outs)) == true, n = 0 }
+                    -- The automation pick takes from storage only; a part from the
+                    -- player's inventory would leave it at the trade below.
+                    local fromInv = 0
+                    for _ in pairs(tbl("CarPartsForSwapInventory")) do fromInv = fromInv + 1 end
+                    if fromInv > 0 then trail[#trail + 1] = fromInv .. " parts from the inventory" end
                     local counts = {}
                     -- Replace All ticks every fluid even on a car with full fluids. With
                     -- no part or fuse to change, a fluid at full is dropped, so a car
@@ -1202,28 +1281,58 @@ local function intake_tick()
                             break
                         end
                     end
-                    if plan and bad > 0 then plan = nil end
+                    -- The export must account for every pick the context holds: a
+                    -- list that's missing, or shorter than the picks, means a name
+                    -- that's wrong for this build, and the plan is refused rather
+                    -- than sent with parts missing.
+                    local picks, keyed = nil, 0
+                    pcall(function()
+                        local n = 0
+                        ctx.PartInstalls:ForEach(function() n = n + 1 end)
+                        picks = n
+                    end)
+                    for _ in pairs(plan.storage) do keyed = keyed + 1 end
+                    if out_field("CarPartsForSwapStorage", table.unpack(outs)) == nil then
+                        trail[#trail + 1] = "no storage list in the export"
+                        bad = bad + 1
+                    elseif picks ~= keyed + fromInv then
+                        trail[#trail + 1] = "picks " .. tostring(picks) .. " but " .. keyed .. " exported"
+                        bad = bad + 1
+                    end
+                    if plan and (bad > 0 or fromInv > 0) then plan = nil end
+                    -- The take: the game's own trade, as its automation page and the
+                    -- mechanic's own dialogue do it. Several slots can hold the same
+                    -- part, and the trade takes each part once, so storage must drop
+                    -- by the number of distinct parts, read back. A drop that doesn't
+                    -- match is undone the game's way (clear every pick, trade again,
+                    -- which puts released parts back) and the plan is refused.
+                    if plan and next(plan.storage) ~= nil then
+                        local st = player_storage()
+                        local want = #distinct_parts(plan.storage)
+                        local before = count_items(st)
+                        run("take", function() ctx:TradePartsWithContainers() end)
+                        local after = count_items(st)
+                        local drop = (before and after) and (before - after) or nil
+                        trail[#trail + 1] = "storage " .. tostring(before) .. " -> " .. tostring(after) .. " for " .. want .. " parts"
+                        if drop ~= want then
+                            local keys = {}
+                            pcall(function() ctx.PartInstalls:ForEach(function(k) keys[#keys + 1] = got(k) end) end)
+                            for _, k in ipairs(keys) do pcall(function() ctx:ClearPart(k) end) end
+                            run("untake", function() ctx:TradePartsWithContainers() end)
+                            local now = count_items(st)
+                            trail[#trail + 1] = "take undone, storage now " .. tostring(now)
+                            if now ~= before then log("plan " .. car .. ": storage was " .. tostring(before) .. " before the take and is " .. tostring(now) .. " after the undo") end
+                            plan = nil
+                        end
+                    end
                 end
             end
         else
             trail[#trail + 1] = "no dialogue"
         end
-        run("clear", function() worker:AutomationClearPartsToChange() end)
         if valid(dlg) then run("close", function() worker:DestroyDialogue() end) end
         log("plan " .. car .. " type " .. partType .. ": " .. table.concat(trail, " "))
-        if not plan then
-            -- The pick already took its parts out of storage; a refused plan
-            -- puts every one it can still name back, so none is lost.
-            local st, n, back = player_storage(), 0, 0
-            for _, it in pairs(picked or {}) do
-                if valid(it) then
-                    n = n + 1
-                    if st and store_item(st, it) then back = back + 1 end
-                end
-            end
-            if n > 0 then log("plan " .. car .. ": refused, " .. back .. " of " .. n .. " picked parts back to storage") end
-            return nil, "the mechanic's parts list couldn't be read"
-        end
+        if not plan then return nil, "the mechanic's parts list couldn't be read" end
         return plan
     end
     -- Writes a plan's lists onto the car's stored task, and onto the robot's
@@ -1449,17 +1558,15 @@ local function intake_tick()
             local pp = profile_of(profileName)
             local mode = mech_on(pp) and pp.mechanic.mode or nil
             local plan, noMech = nil, false
-            -- The game's pick takes its parts out of storage at once (the
-            -- mechanic's AddCarPart does), and clearing the pick doesn't put them
-            -- back. So any picked part that doesn't end up on a task goes back to
-            -- storage here: a job that's refused, or a Custom pick of another tier.
+            -- A plan's parts are out of storage once plan_parts returns it. So any
+            -- picked part that doesn't end up on a task goes back to storage here:
+            -- a job that's refused, or a Custom pick of another tier. Several slots
+            -- can hold the same part, which goes back once.
             local function give_back(parts, reason)
                 local st, n, back = player_storage(), 0, 0
-                for _, it in pairs(parts or {}) do
-                    if valid(it) then
-                        n = n + 1
-                        if st and store_item(st, it) then back = back + 1 end
-                    end
+                for _, it in ipairs(distinct_parts(parts)) do
+                    n = n + 1
+                    if st and store_item(st, it) then back = back + 1 end
                 end
                 if n > 0 then log("intake " .. c.id .. ": " .. back .. " of " .. n .. " picked parts back to storage (" .. reason .. ")") end
             end
@@ -1497,6 +1604,17 @@ local function intake_tick()
                     for k, it in pairs(res.storage) do
                         local fuseKey = tonumber(k) ~= nil
                         if tiers[t][k] or (fuseKey and i == 1) then plan.storage[k] = it else spare[#spare + 1] = it end
+                    end
+                    -- A part can be picked for a kept slot and a spare one at once;
+                    -- it stays with the plan.
+                    local kept = {}
+                    for _, it in ipairs(distinct_parts(plan.storage)) do
+                        local okN, n = pcall(function() return it:GetFullName() end)
+                        if okN and n then kept[n] = true end
+                    end
+                    for j = #spare, 1, -1 do
+                        local okN, n = pcall(function() return spare[j]:GetFullName() end)
+                        if okN and kept[n] then table.remove(spare, j) end
                     end
                     if i == 1 then plan.fluids, plan.fuses, plan.cond = res.fluids, res.fuses, res.cond end
                     give_back(spare, t .. " parts not used by this profile")
@@ -1677,15 +1795,26 @@ local function parts_of(robot, car)
     local ptc = mw and field_named(mw[3], "PartsToChange")
     local task, unread = stored_task(robot, car)
     if unread or not ptc then return nil end
-    local items = {}
+    local items, seen = {}, {}
     if not task then return items end
     for _, listName in ipairs({ "CarPartsForSwap_Storage", "CarPartsForSwap_Inventory" }) do
         local lf = field_named(ptc[3], listName)
         if lf then
+            -- Several slots can hold the same part; it's listed once, or a
+            -- return would put it back twice.
             local okL = pcall(function()
                 task[mw[1]][ptc[1]][lf[1]]:ForEach(function(_, v)
                     local ok, it = pcall(function() return v:get() end)
-                    if ok and valid(it) then items[#items + 1] = it end
+                    if ok and valid(it) then
+                        -- A part whose name can't be read is kept: one returned
+                        -- twice costs less than one never returned.
+                        local okN, n = pcall(function() return it:GetFullName() end)
+                        if not (okN and n) then items[#items + 1] = it
+                        elseif not seen[n] then
+                            seen[n] = true
+                            items[#items + 1] = it
+                        end
+                    end
                 end)
             end)
             if not okL then return nil end
@@ -3241,18 +3370,27 @@ ui.picker_button = function(h, outer, id, w)
     return make_button(host, h.hostPath, outer, "Profile: " .. (a or "None"), w or 260, 40,
         "pick:" .. id, 16, a and COLORS.btn or COLORS.btnOff)
 end
+-- Fixed rows of four, not a WrapBox: a new WrapBox measures its height before
+-- it knows its width, so on every page rebuild the open list came out at one
+-- height and settled at another a frame later, and the page bounced.
 ui.picker_choices = function(h, outer, id)
-    local wrap = new_widget("WrapBox", outer)
+    local col = new_widget("VerticalBox", outer)
     local host = resolve(h.hostPath)
     local cur = assignments[id]
+    local row, count = nil, 0
     local function choice(label, name)
+        if count % 4 == 0 then
+            row = new_widget("HorizontalBox", outer)
+            col:AddChildToVerticalBox(row)
+        end
+        count = count + 1
         local b = make_button(host, h.hostPath, outer, label, 200, 36, "assignto:" .. id .. "|" .. (name or ""), 15,
             (name == cur and id ~= "*") and COLORS.btnOn or COLORS.btnDark)
-        pad(wrap:AddChildToWrapBox(b), 0, 4, 8, 4)
+        pad(row:AddChildToHorizontalBox(b), 0, 4, 8, 4)
     end
     choice("None", nil)
     for _, n in ipairs(profile_names()) do choice(n, n) end
-    return wrap
+    return col
 end
 -- Cars that can be ticked for one shared profile: on an automation spot, no task yet.
 ui.multi_free = function()
@@ -3265,29 +3403,45 @@ end
 -- leads with Select Cars, which makes a click on the map tick a car instead
 -- of opening its panel (a held Shift can't be read while the tablet has the
 -- keyboard: the controller reports it up).
-ui.multi_bar = function(h, list, outer, board)
+-- Drops ticks on cars that have their task or have left, and closes what
+-- needs a ticked car. Run before anything is drawn from the selection.
+ui.multi_tidy = function()
     local free, n = ui.multi_free(), 0
     ui.multi = ui.multi or {}
     for id in pairs(ui.multi) do if free[id] then n = n + 1 else ui.multi[id] = nil end end
     if n == 0 and ui.pickFor == "*" then ui.pickFor = nil end
     if not next(free) then ui.boardTick = nil end
-    if next(free) then
-        local bar = new_row(outer, list)
-        if board then
-            add_button(h, bar, ui.boardTick and "Done Selecting" or "Select Cars", 200, "btick:",
-                ui.boardTick and COLORS.btnOn or COLORS.btn, 16)
-        end
-        row_text(bar, outer, n == 1 and "1 car selected" or (n .. " cars selected"), nil, n > 0 and COLORS.text or COLORS.dim, 16)
-        if n > 0 then
-            local ps = bar:AddChildToHorizontalBox(make_button(resolve(h.hostPath), h.hostPath, outer,
-                "Set Profile", 220, 40, "pick:*", 16, COLORS.btn))
-            pad(ps, 12, 4, 8, 4)
-            valign(ps, 2)
-        end
-        add_button(h, bar, "Select All", 160, "mall:", COLORS.btnDark, 16)
-        if n > 0 then add_button(h, bar, "Clear", 120, "mclear:", COLORS.btnDark, 16) end
-        if ui.pickFor == "*" and n > 0 then pad(list:AddChildToVerticalBox(ui.picker_choices(h, outer, "*")), 0, 0, 0, 6) end
+    return free, n
+end
+-- On the Board the bar is always there with every button in the same place,
+-- dimmed when it has nothing to act on, so ticking a car or the last free car
+-- getting its task never moves the map. Its profile list opens in the panel
+-- above, not under the bar. A dimmed button's action is harmless: the tidy
+-- undoes it on the next rebuild.
+ui.multi_bar = function(h, list, outer, board)
+    local free, n = ui.multi_tidy()
+    local any = next(free) ~= nil
+    if not (any or board) then return free, n end
+    local bar = new_row(outer, list)
+    if board then
+        add_button(h, bar, ui.boardTick and "Done Selecting" or "Select Cars", 200, "btick:",
+            ui.boardTick and COLORS.btnOn or (any and COLORS.btn or COLORS.btnOff), 16)
     end
+    local t = make_text(outer, not any and "No cars need a profile" or (n == 1 and "1 car selected" or (n .. " cars selected")), 16,
+        n > 0 and COLORS.text or COLORS.dim)
+    local tb = new_widget("SizeBox", outer)
+    pcall(function() tb:SetWidthOverride(200) end)
+    tb:SetContent(t)
+    local ts = bar:AddChildToHorizontalBox(tb)
+    valign(ts, 2)
+    pad(ts, 0, 0, 12, 0)
+    local ps = bar:AddChildToHorizontalBox(make_button(resolve(h.hostPath), h.hostPath, outer,
+        "Set Profile", 220, 40, "pick:*", 16, ui.pickFor == "*" and COLORS.btnOn or (n > 0 and COLORS.btn or COLORS.btnOff)))
+    pad(ps, 0, 4, 8, 4)
+    valign(ps, 2)
+    add_button(h, bar, "Select All", 160, "mall:", any and COLORS.btnDark or COLORS.btnOff, 16)
+    add_button(h, bar, "Clear", 120, "mclear:", n > 0 and COLORS.btnDark or COLORS.btnOff, 16)
+    if not board and ui.pickFor == "*" and n > 0 then pad(list:AddChildToVerticalBox(ui.picker_choices(h, outer, "*")), 0, 0, 0, 6) end
     return free, n
 end
 
@@ -3514,11 +3668,36 @@ end
 local function fill_panel(h, list, outer, state, entries, tasks)
     local card = make_border(outer, COLORS.card, 14, 12, 14, 12)
     local sbox = new_widget("SizeBox", outer)
-    pcall(function() sbox:SetHeightOverride(210) end)
+    -- Always this high, so the map below never moves. What doesn't fit
+    -- scrolls inside the panel instead of spilling over the bar below it.
+    pcall(function() sbox:SetHeightOverride(250) end)
     sbox:SetContent(card)
     pad(list:AddChildToVerticalBox(sbox), 0, 0, 0, 10)
+    local scroll = new_widget("ScrollBox", outer)
+    card:SetContent(scroll)
     local row = new_widget("HorizontalBox", outer)
-    card:SetContent(row)
+    scroll:AddChild(row)
+    -- An open profile list takes the panel's place until a profile is picked
+    -- or it's cancelled. A car's own list closes once the car has its task
+    -- or has left its spot.
+    local pf = ui.pickFor
+    if pf and pf ~= "*" then
+        local pw = state.where[pf]
+        if not (pw and pw.kind == "spot" and not tasks[pf]) then ui.pickFor, pf = nil, nil end
+    end
+    if pf then
+        local n = 0
+        for _ in pairs(ui.multi or {}) do n = n + 1 end
+        local col = new_widget("VerticalBox", outer)
+        fill(row:AddChildToHorizontalBox(col), 1)
+        local top = new_widget("HorizontalBox", outer)
+        col:AddChildToVerticalBox(top)
+        row_text(top, outer, pf == "*" and ("Profile for " .. (n == 1 and "1 selected car" or (n .. " selected cars")))
+            or ("Profile for " .. car_label_by_id(pf)), 1, COLORS.white, 20)
+        add_button(h, top, "Cancel", 140, "pick:" .. pf, COLORS.btnDark, 16)
+        pad(col:AddChildToVerticalBox(ui.picker_choices(h, outer, pf)), 0, 6, 0, 0)
+        return
+    end
     local id = pick_car(state, entries)
     if not id then
         local col = new_widget("VerticalBox", outer)
@@ -3562,7 +3741,10 @@ local function fill_panel(h, list, outer, state, entries, tasks)
         info:AddChildToVerticalBox(make_text(outer, "Still to Visit", 14, COLORS.dim))
         -- One chip per station; the first is green while the
         -- robot is on this car (it's the station it's at or heading to).
-        local chips = new_widget("WrapBox", outer)
+        -- Fixed rows of three, not a WrapBox, which measures its height before
+        -- its width and so shifted the lines under it on every rebuild.
+        local chips = new_widget("VerticalBox", outer)
+        local chipRow
         local chipBg, chipFg = { R = 0.010, G = 0.040, B = 0.050, A = 1 }, { R = 0.62, G = 0.78, B = 0.80, A = 1 }
         local nowBg, nowFg = { R = 0.012, G = 0.090, B = 0.016, A = 1 }, { R = 0.55, G = 0.92, B = 0.55, A = 1 }
         local names = #left > 0 and left or { "Finishing" }
@@ -3585,7 +3767,11 @@ local function fill_panel(h, list, outer, state, entries, tasks)
             local now = target ~= nil and nm == target
             local chip = make_border(outer, now and nowBg or chipBg, 10, 3, 10, 3)
             chip:SetContent(make_text(outer, nm, 14, now and nowFg or chipFg))
-            pad(chips:AddChildToWrapBox(chip), 0, 3, 6, 3)
+            if (i - 1) % 3 == 0 then
+                chipRow = new_widget("HorizontalBox", outer)
+                chips:AddChildToVerticalBox(chipRow)
+            end
+            pad(chipRow:AddChildToHorizontalBox(chip), 0, 3, 6, 3)
         end
         info:AddChildToVerticalBox(chips)
         local secs = stalled_for(id)
@@ -3620,7 +3806,6 @@ local function fill_panel(h, list, outer, state, entries, tasks)
             local on = ui.multi and ui.multi[id]
             pad(actions:AddChildToVerticalBox(make_button(host, h.hostPath, outer, on and "Selected" or "Select", 260, 44,
                 "msel:" .. id, 16, on and COLORS.btnOn or COLORS.btnDark)), 0, 0, 0, 8)
-            if ui.pickFor == id then info:AddChildToVerticalBox(ui.picker_choices(h, outer, id)) end
             if gaveUp then
                 actions:AddChildToVerticalBox(make_button(host, h.hostPath, outer, "Try Again", 260, 44, "retry:" .. id, 16, COLORS.btnDark))
             end
@@ -3673,7 +3858,8 @@ local function robot_blockers(robot, state)
         if not w or w.kind == "moving" then
             local info, vehicle = info_by_id(id), nil
             if info then pcall(function() vehicle = info.Vehicle end) end
-            check(vehicle, "(not at a station or parking spot)")
+            -- Short, as the platform line names up to two: the map draws these in the aisle.
+            check(vehicle, "in the aisle")
         end
     end
     -- The player, who the robot also stops for.
@@ -3696,7 +3882,11 @@ local function robot_line(state)
         local blockers = robot_blockers(robot, state or map_state())
         if #blockers > 0 then
             local names = {}
-            for _, b in ipairs(blockers) do names[#names + 1] = b.you and "you" or (car_label_by_id(b.id) .. " " .. b.where) end
+            -- Two named at most, so the line fits its fixed two lines.
+            for i, b in ipairs(blockers) do
+                if i <= 2 then names[#names + 1] = b.you and "you" or (car_label_by_id(b.id) .. " " .. b.where) end
+            end
+            if #blockers > 2 then names[#names + 1] = (#blockers - 2) .. " more (red on the map)" end
             text = "Platform: Waiting: its path is blocked by " .. table.concat(names, ", ")
         else
             text = "Platform: Waiting: its path is blocked, but not by you or by a car on a parking spot, at a station or in automation"
@@ -3717,6 +3907,21 @@ local function robot_line(state)
 end
 local lastRobotGlow = nil
 
+-- The platform line: always two lines high, there or not and wrapped or
+-- not, so what's under it never moves. A longer line scrolls in its own
+-- space: it's the only place that says why the platform is waiting, so
+-- none of it is cut off.
+ui.robot_strip = function(list, outer, rtext, rbad)
+    local rt = make_text(outer, rtext or "", 16, rbad and COLORS.bad or COLORS.text)
+    pcall(function() rt:SetAutoWrapText(true) end)
+    local rsb = new_widget("SizeBox", outer)
+    pcall(function() rsb:SetHeightOverride(46) end)
+    local rscroll = new_widget("ScrollBox", outer)
+    rscroll:AddChild(rt)
+    rsb:SetContent(rscroll)
+    pad(list:AddChildToVerticalBox(rsb), 0, 0, 0, 8)
+end
+
 local function fill_board_map(h, list, outer)
     local state, why = map_state()
     if not state then row_text(new_row(outer, list), outer, player_reason(why), 1, COLORS.dim) return end
@@ -3733,6 +3938,10 @@ local function fill_board_map(h, list, outer)
         end
     end
     if ui.selCar and not state.where[ui.selCar] then ui.selCar = nil end
+    -- Everything above the map has a fixed height, so the map never moves:
+    -- the panel, the selection bar and the platform line. Lines that come
+    -- and go (stuck lifts, held stations) go under the legend.
+    ui.multi_tidy()
     fill_panel(h, list, outer, state, entries, tasks)
     ui.multi_bar(h, list, outer, true)
     local rtext, rbad, glow = robot_line(state)
@@ -3740,33 +3949,7 @@ local function fill_board_map(h, list, outer)
         state.blocking = {}
         for _, b in ipairs(robot_blockers(robot_now(), state)) do if b.id then state.blocking[b.id] = true end end
     end
-    -- The platform line keeps two lines' height whether its text wraps or
-    -- not, so the map below doesn't move each time the line changes. A
-    -- minimum, not an override: a longer line still pushes the map down
-    -- rather than being cut off. No line (no platform yet), no space.
-    if rtext then
-        local rt = make_text(outer, rtext, 16, rbad and COLORS.bad or COLORS.text)
-        pcall(function() rt:SetAutoWrapText(true) end)
-        local rsb = new_widget("SizeBox", outer)
-        pcall(function() rsb:SetMinDesiredHeight(44) end)
-        rsb:SetContent(rt)
-        pad(list:AddChildToVerticalBox(rsb), 0, 0, 0, 8)
-    end
-    for _, sl in ipairs(ui.stuck_lifts(state)) do
-        local row = new_row(outer, list)
-        if sl.holds then
-            row_text(row, outer, sl.label .. ": the lift is stuck up. It still counts " .. (sl.heldId and car_label_by_id(sl.heldId) or "a car")
-                .. " as on it, though the car has left the bay, so the bay can't be used. Lowering it from here would pull that car back, so the mod can't lower it yet.", 1, COLORS.bad, 16)
-        else
-            row_text(row, outer, sl.label .. ": the lift is up with no car in the bay, so the bay can't be used.", 1, COLORS.bad, 16)
-            add_button(h, row, "Lower Lift", 180, "lowerlift:" .. sl.n, COLORS.btn, 18)
-        end
-    end
-    for _, hs in ipairs(ui.held_stations(state)) do
-        local row = new_row(outer, list)
-        row_text(row, outer, hs.label .. ": the game is still holding this station, though no car is in it.", 1, COLORS.bad, 16)
-        add_button(h, row, "Free Station", 180, "freestation:" .. hs.t .. ":" .. hs.n, COLORS.btn, 18)
-    end
+    ui.robot_strip(list, outer, rtext, rbad)
 
     local canvas = new_widget("CanvasPanel", outer)
     local frame = new_widget("SizeBox", outer)
@@ -3826,15 +4009,23 @@ local function fill_board_map(h, list, outer)
         at_canvas(canvas, make_text(outer, "+" .. (#aisle - 4) .. " more (see List)", 13, MAPC.dimtext), 870, 310, 110, 20)
     end
     -- The legend, under the map.
-    -- A WrapBox, so a long legend goes onto a second line instead of being cut off.
-    local legW = new_widget("WrapBox", outer)
+    -- Two fixed rows of four, so it is never cut off. Not a WrapBox: a new one
+    -- measures its height before its width, and where the legend wraps it
+    -- flickered on every page rebuild.
+    local legW = new_widget("VerticalBox", outer)
     pad(list:AddChildToVerticalBox(legW), 0, 2, 0, 2)
+    local legRow, legN = nil, 0
     for _, it in ipairs({ { MAPC.queued, MAPC.queued, "Queued" }, { MAPC.working, MAPC.working, "In Automation" },
         { MAPC.working, MAPC.robot, "Platform Is on It" }, { MAPC.stuck, MAPC.stuck, "Possibly Stalled" },
         { MAPC.noprofile, MAPC.noprofile, "Needs a Profile" }, { MAPC.queued, MAPC.label, "Selected" },
         { MAPC.lot, MAPC.spot, "Parking Spot" }, { MAPC.building, MAPC.off, "Not Built" } }) do
+        if legN % 4 == 0 then
+            legRow = new_widget("HorizontalBox", outer)
+            legW:AddChildToVerticalBox(legRow)
+        end
+        legN = legN + 1
         local leg = new_widget("HorizontalBox", outer)
-        legW:AddChildToWrapBox(leg)
+        legRow:AddChildToHorizontalBox(leg)
         local sw = make_border(outer, it[2], 2, 2, 2, 2)
         sw:SetContent(make_border(outer, it[1]))
         local sb = new_widget("SizeBox", outer)
@@ -3846,20 +4037,27 @@ local function fill_board_map(h, list, outer)
         pad(sl, 0, 4, 6, 4)
         row_text(leg, outer, it[3], nil, COLORS.dim, 13)
     end
+    for _, sl in ipairs(ui.stuck_lifts(state)) do
+        local row = new_row(outer, list)
+        if sl.holds then
+            row_text(row, outer, sl.label .. ": the lift is stuck up. It still counts " .. (sl.heldId and car_label_by_id(sl.heldId) or "a car")
+                .. " as on it, though the car has left the bay, so the bay can't be used. Lowering it from here would pull that car back, so the mod can't lower it yet.", 1, COLORS.bad, 16)
+        else
+            row_text(row, outer, sl.label .. ": the lift is up with no car in the bay, so the bay can't be used.", 1, COLORS.bad, 16)
+            add_button(h, row, "Lower Lift", 180, "lowerlift:" .. sl.n, COLORS.btn, 18)
+        end
+    end
+    for _, hs in ipairs(ui.held_stations(state)) do
+        local row = new_row(outer, list)
+        row_text(row, outer, hs.label .. ": the game is still holding this station, though no car is in it.", 1, COLORS.bad, 16)
+        add_button(h, row, "Free Station", 180, "freestation:" .. hs.t .. ":" .. hs.n, COLORS.btn, 18)
+    end
 end
 
 local function fill_board(h, list, outer)
     if ui.boardView == "list" then
         local rtext, rbad = robot_line()
-        -- Same two-line minimum as the map view, so the rows don't move either.
-        if rtext then
-            local rt = make_text(outer, rtext, 16, rbad and COLORS.bad or COLORS.text)
-            pcall(function() rt:SetAutoWrapText(true) end)
-            local rsb = new_widget("SizeBox", outer)
-            pcall(function() rsb:SetMinDesiredHeight(44) end)
-            rsb:SetContent(rt)
-            pad(list:AddChildToVerticalBox(rsb), 0, 0, 0, 8)
-        end
+        ui.robot_strip(list, outer, rtext, rbad)
         fill_board_list(h, list, outer)
         fill_waiting_list(h, list, outer)
     else
@@ -4900,9 +5098,16 @@ local function build_panel(h, host)
     add_button(h, tabs, "Front Parking", 220, "page:front", COLORS.btn, 20)
     add_button(h, tabs, "Profiles", 160, "page:profiles", COLORS.btn, 20)
     local status = make_text(tree, "", 18, COLORS.good)
-    -- Wrapped: a status can run to two sentences (car names included).
+    -- Wrapped: a status can run to two sentences (car names included). Always
+    -- two lines high, so a status showing or clearing never moves the page;
+    -- the rare longer one scrolls in its own space rather than being cut off.
     pcall(function() status:SetAutoWrapText(true) end)
-    pad(main:AddChildToVerticalBox(status), 34, 6, 30, 4)
+    local ssb = new_widget("SizeBox", tree)
+    pcall(function() ssb:SetHeightOverride(52) end)
+    local sscroll = new_widget("ScrollBox", tree)
+    sscroll:AddChild(status)
+    ssb:SetContent(sscroll)
+    pad(main:AddChildToVerticalBox(ssb), 34, 6, 30, 4)
     local scroll = new_widget("ScrollBox", tree)
     local list = new_widget("VerticalBox", tree)
     scroll:AddChild(list)
@@ -5081,6 +5286,8 @@ local function do_action(hostPath, action)
             ui.multi = ui.multi or {}
             ui.multi[arg] = (not ui.multi[arg]) or nil
         else
+            -- A car's own open profile list gives the panel back to the car clicked.
+            if ui.pickFor and ui.pickFor ~= "*" then ui.pickFor = nil end
             ui.selCar = arg
         end
         set_status("")
@@ -5496,8 +5703,12 @@ local function add_icon(host, kind)
         local icons = host.WBP_TabletIcons
         row, source = icons.HorizontalBox_1, icons.Icon_Camera
     else
+        -- The top row: the bottom one lines up with the power button, and
+        -- the rows are centred with no width limit, so an icon added there
+        -- pushes the row under it.
         local bar = host.WBP_TaskbarWidget
-        row, source = bar.HorizontalBox, bar.Icon_ShoppingList
+        row, source = bar.HorizontalBox_1, bar.Icon_Mail
+        if not valid(row) or not valid(source) then row, source = bar.HorizontalBox, bar.Icon_ShoppingList end
     end
     if not valid(row) or not valid(source) then log("icon row not found on " .. kind) return end
     local lib, cls = resolve(WIDGET_LIBRARY), resolve(ICON_CLASS)

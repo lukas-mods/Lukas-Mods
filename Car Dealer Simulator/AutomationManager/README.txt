@@ -1,4 +1,4 @@
-Automation Manager v1.0.4 -- by Luka's Mods
+Automation Manager v1.0.5 -- by Luka's Mods
 Car Dealer Simulator UE4SS mod
 
 WHAT IT DOES
@@ -70,9 +70,9 @@ Each page has a one-line hint, and Help in the app explains every part.
 
 REQUIREMENTS
   * Car Dealer Simulator on PC. Tested on the Steam version, game build
-    26731899. This version's fixes were tested on 26974866. The Microsoft
-    Store / Xbox PC version is untested, and UE4SS installs differently
-    there.
+    26731899. This version's fixes were tested on 27260860 and 27286278.
+    The Microsoft Store / Xbox PC version is untested, and UE4SS installs
+    differently there.
   * UE4SS (the mod loader), an EXPERIMENTAL build: the game runs on Unreal
     Engine 5.4, which the stable UE4SS release doesn't support. Tested with
     the build whose log says "UE4SS - v3.0.1 Beta #0 - Git SHA #44afb36d".
@@ -130,7 +130,7 @@ CHECK THAT IT LOADED
       ...\Binaries\Win64\ue4ss\UE4SS.log
   It should contain:
       Mod 'AutomationManager' has enabled.txt, starting mod.
-      [AutomationManager] v1.0.4 (... B, sum ...) loaded (running)
+      [AutomationManager] v1.0.5 (... B, sum ...) loaded (running)
   In the game, the Automation Manager app appears on the tablet and on the
   office computer once a save has loaded -- not on the main menu.
 

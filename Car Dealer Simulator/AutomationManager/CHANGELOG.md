@@ -2,6 +2,19 @@
 
 Released versions only.
 
+## 1.0.5 - Game Update Fixes
+
+Bug fixes. No new features.
+
+- Mechanic jobs work again. Since the game's Hotfix #296 (December 9), cars on a Replace, Disassemble or Custom profile got no task.
+- Reset Car puts each part back once. Since the game's Hotfix #296, it could put back more parts than the job had taken.
+- Cars painted or tuned at the Tuning Garage, and cars with Custom paint, skip the Paint Booth.
+- The Off Rider Plateau shows its own photo in Automation Manager.
+- The Phantom Regal shows its own photo in Automation Manager.
+- The app's icon on the office computer now sits in the top row, clear of the power button.
+- The colour legend under the Board's map no longer flickers.
+- The Board's map stays put: selecting cars, opening a profile list, a status message or a platform-line change no longer pushes it down.
+
 ## 1.0.4 - Profile Fixes
 
 Bug fixes. No new features.
