@@ -140,6 +140,26 @@ Needs the Steam version of the game and BepInEx 6.0.0-be.790 (Unity IL2CPP), the
 
 ---
 
+<p align="center">
+  <img src=".github/assets/lukas-mods-lyf-logo.png" width="200" alt="Luka's Mods Lightyear Frontier logo">
+</p>
+
+<h2 align="center">Lightyear Frontier</h2>
+
+### Frontier Almanac
+
+<p align="center">
+  <img src=".github/assets/frontier-almanac-hero.jpg" width="720" alt="Frontier Almanac's side panel on a farm: one row per patch with its crop, yield, harvest time and water, and Seeds to Replant below">
+</p>
+
+What to water, what's ready and what to plant next. A side panel shows your farm while you play, and the F2 menu has every seed you have and still need, and a plan for your next planting. It only reads: it never changes your game or your save.
+
+**[Download on Nexus Mods](https://www.nexusmods.com/lightyearfrontier/mods/77)** · **[Full Guide](guides/lightyear-frontier/frontier-almanac.md)** · **[Release 1.0.0](../../releases/tag/LYF-FrontierAlmanac-1.0.0)**
+
+Needs the Steam version of the game and UE4SS v4.0.0: [our UE4SS page on Nexus Mods](https://www.nexusmods.com/lightyearfrontier/mods/76), whose log says `UE4SS - v4.0.0 - Git SHA #30afe5ff`. With Vortex, our [Lightyear Frontier Vortex Extension](https://www.nexusmods.com/site/mods/2686) installs it for you.
+
+---
+
 ## Found a Problem, or Have an Idea?
 
 If the mod has its own in-game app, use its **Report a Bug** or **Request a Feature** button. For any mod, you can also [open a GitHub issue](../../issues/new/choose) and pick the **Bug Report** or **Feature Request** form, or post on the mod's Nexus page. GitHub needs a free account.
